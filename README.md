@@ -3,13 +3,11 @@
 A handheld **spectrum analyzer + SDR receiver** running entirely on an
 **M5Stack Tab5** (ESP32-P4). Plug an RTL-SDR dongle into the USB-A port and get a
 live spectrum, waterfall, touch tuning and demodulated audio — no PC needed.
-
-![Tab5SA running on the M5Stack Tab5](screenshot.png)
-
 this project current tested on thr earliest batch of Tab5
 which is ILI9881C + GT911 chipset for the screen.
 the recent batch used ST7123/ST7121 chipset, so you need to modify the code accordingly
 
+![Tab5SA running on the M5Stack Tab5](screenshot.png)
 
 ## Specs
 
