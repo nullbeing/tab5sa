@@ -5,7 +5,6 @@
 
 #include "st7123_lcd.h"
 #include "misc/bsp_display.h"
-#include "st7123_init_data.h"
 #include "driver/ledc.h"
 #include "esp_ldo_regulator.h"
 #include "esp_lcd_panel_io.h"
@@ -76,7 +75,7 @@ esp_err_t st7123_lcd_init(const st7123_lcd_config_t *config, st7123_lcd_t *lcd) 
         .bus_id = 0,
         .num_data_lanes = 2,
         .phy_clk_src = MIPI_DSI_PHY_CLK_SRC_DEFAULT,
-        .lane_bit_rate_mbps = 870,
+        .lane_bit_rate_mbps = config->lane_bit_rate_mbps ? config->lane_bit_rate_mbps : 870,
     };
     ret = esp_lcd_new_dsi_bus(&bus_config, &state->mipi_dsi_bus);
     if (ret != ESP_OK) goto err_ldo;
@@ -90,22 +89,23 @@ esp_err_t st7123_lcd_init(const st7123_lcd_config_t *config, st7123_lcd_t *lcd) 
     ret = esp_lcd_new_panel_io_dbi(state->mipi_dsi_bus, &dbi_config, &state->io);
     if (ret != ESP_OK) goto err_dsi_bus;
 
-    // Install LCD Driver of ST7123
+    // Install LCD Driver of the ST-series panel
     esp_lcd_dpi_panel_config_t dpi_config = {
         .virtual_channel = 0,
         .dpi_clk_src = MIPI_DSI_DPI_CLK_SRC_DEFAULT,
-        .dpi_clock_freq_mhz = 75,
+        .dpi_clock_freq_mhz = config->dpi_clock_freq_mhz ? config->dpi_clock_freq_mhz : 75,
         .pixel_format = rgb888 ? LCD_COLOR_PIXEL_FORMAT_RGB888 : LCD_COLOR_PIXEL_FORMAT_RGB565,
         .num_fbs = state->fb_num,
         .video_timing = {
             .h_size = config->size.width,
             .v_size = config->size.height,
-            .hsync_pulse_width = 40,
-            .hsync_back_porch = 140,
-            .hsync_front_porch = 40,
-            .vsync_pulse_width = 2,
-            .vsync_back_porch = 8,
-            .vsync_front_porch = 220,
+            // Defaults are the ST7123 values; the ST7121 needs its own.
+            .hsync_pulse_width = config->video_timing.hsync_pulse_width ? config->video_timing.hsync_pulse_width : 40,
+            .hsync_back_porch = config->video_timing.hsync_back_porch ? config->video_timing.hsync_back_porch : 140,
+            .hsync_front_porch = config->video_timing.hsync_front_porch ? config->video_timing.hsync_front_porch : 40,
+            .vsync_pulse_width = config->video_timing.vsync_pulse_width ? config->video_timing.vsync_pulse_width : 2,
+            .vsync_back_porch = config->video_timing.vsync_back_porch ? config->video_timing.vsync_back_porch : 8,
+            .vsync_front_porch = config->video_timing.vsync_front_porch ? config->video_timing.vsync_front_porch : 220,
         },
         .flags = {
             .use_dma2d = 1,
@@ -113,8 +113,8 @@ esp_err_t st7123_lcd_init(const st7123_lcd_config_t *config, st7123_lcd_t *lcd) 
     };
 
     st7123_vendor_config_t vendor_config = {
-        .init_cmds = bsp_lcd_st7123_specific_init_code_default_ptr,
-        .init_cmds_size = bsp_lcd_st7123_specific_init_code_default_num,
+        .init_cmds = config->init_cmds,
+        .init_cmds_size = config->init_cmds_size,
         .mipi_config = {
             .dsi_bus = state->mipi_dsi_bus,
             .dpi_config = &dpi_config,

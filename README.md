@@ -51,6 +51,24 @@ Two things that cost time if forgotten: the USB-A VBUS is off until the firmware
 enables it, and the Tab5 will not charge unless `CHG_EN` on the PI4IOE expander is
 driven high (the BSP does both at boot).
 
+### Panel revisions
+
+M5Stack has shipped three display/touch pairings and they are not interchangeable:
+
+| Touch controller | Panel |
+|---|---|
+| GT911 @ `0x5D` | ILI9881C |
+| ST @ `0x55`, FW `1` | ST7121 |
+| ST @ `0x55`, FW `3` | ST7123 |
+
+A wrong panel driver is a black screen with a clean log, so the panel is picked at
+boot from the touch controller and its firmware version (the two ST panels share
+an I2C address, so the version is the only thing that separates them). The ST
+revisions also need `LCD_RST` *released to an input with a pull-up* rather than
+driven high, which is why the reset happens after detection. If your unit boots
+with working audio and touch but no picture, force the driver in `menuconfig` →
+*Tab5 Board Support* → *Display panel driver*.
+
 ## Build & flash
 
 Requires **ESP-IDF v5.5**.

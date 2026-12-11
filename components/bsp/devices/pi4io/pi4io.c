@@ -170,6 +170,61 @@ esp_err_t pi4io_set_output(pi4io_t pi4io, uint8_t pin, bool value) {
     return pi4io_write_reg(pi4io, PI4IO_REG_OUT_SET, pi4io->output);
 }
 
+esp_err_t pi4io_set_pin_mode(pi4io_t pi4io, uint8_t pin, pi4io_pin_mode_t mode, bool pull_up) {
+    if (pi4io == NULL || pin >= 8 || mode == PI4IO_PIN_MODE_NONE) return ESP_ERR_INVALID_ARG;
+
+    uint8_t mask = 1 << pin;
+    uint8_t io_dir = pi4io->direction;
+    uint8_t out_set = pi4io->output;
+    uint8_t pull_sel, pull_en, in_def;
+    esp_err_t ret;
+
+    // Read-modify-write so the other pins keep their configuration.
+    ret = pi4io_read_reg(pi4io, PI4IO_REG_PULL_SEL, &pull_sel);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_read_reg(pi4io, PI4IO_REG_PULL_EN, &pull_en);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_read_reg(pi4io, PI4IO_REG_IN_DEF_STA, &in_def);
+    if (ret != ESP_OK) return ret;
+
+    if (mode == PI4IO_PIN_MODE_OUTPUT) {
+        io_dir |= mask;
+        // A pull on a driven pin only wastes current, so drop it.
+        pull_sel &= ~mask;
+        pull_en &= ~mask;
+    } else {
+        io_dir &= ~mask;
+        if (pull_up) {
+            // The default-state bit is what makes the pull-up read high before
+            // anything drives the line, which is the point of releasing it.
+            in_def |= mask;
+            pull_sel |= mask;
+            pull_en |= mask;
+        } else {
+            in_def &= ~mask;
+            pull_sel &= ~mask;
+            pull_en &= ~mask;
+        }
+    }
+
+    // Level first, then direction: that way the switch to output low never
+    // glitches the line high on the way through.
+    ret = pi4io_write_reg(pi4io, PI4IO_REG_OUT_SET, out_set);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_write_reg(pi4io, PI4IO_REG_PULL_SEL, pull_sel);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_write_reg(pi4io, PI4IO_REG_PULL_EN, pull_en);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_write_reg(pi4io, PI4IO_REG_IN_DEF_STA, in_def);
+    if (ret != ESP_OK) return ret;
+    ret = pi4io_write_reg(pi4io, PI4IO_REG_IO_DIR, io_dir);
+    if (ret != ESP_OK) return ret;
+
+    pi4io->direction = io_dir;
+    pi4io->output = out_set;
+    return ESP_OK;
+}
+
 esp_err_t pi4io_get_input(pi4io_t pi4io, uint8_t pin, bool *value) {
     if (pi4io == NULL || pin >= 8 || value == NULL) return ESP_ERR_INVALID_ARG;
 

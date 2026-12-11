@@ -18,8 +18,11 @@ config BSP_TAB5_PANEL_AUTO
 config BSP_TAB5_PANEL_FORCE_ILI9881C
     bool "Force ILI9881C"
 
-config BSP_TAB5_PANEL_FORCE_ST7123
+config BSP_TAB5_PANEL_ST7123
     bool "Force ST7123"
+
+config BSP_TAB5_PANEL_FORCE_ST7121
+    bool "Force ST7121"
 
 endchoice
 

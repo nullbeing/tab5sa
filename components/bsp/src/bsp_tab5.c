@@ -23,6 +23,8 @@
 #include "gt911/gt911.h"
 #include "st7123/st7123_lcd.h"
 #include "st7123/st7123_touch.h"
+#include "st7123/st7123_init_data.h"
+#include "st7121/st7121_init_data.h"
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_hosted.h"
@@ -42,6 +44,7 @@ static pi4io_t pi4ioe1, pi4ioe2;
 typedef enum {
     BSP_PANEL_ILI9881C,
     BSP_PANEL_ST7123,
+    BSP_PANEL_ST7121,
 } bsp_panel_type_t;
 
 static void **frame_buffers;
@@ -117,6 +120,65 @@ static uint8_t touch_reset_and_probe(void)
     return 0;
 }
 
+/*
+ * Read the ST touch controller's firmware version.
+ *
+ * The ST7121 and ST7123 revisions carry the same touch controller at the same
+ * address (0x55), so its mere presence cannot tell the two panels apart. The
+ * controller reports a version at register 0x0000 and M5Stack binds that number
+ * to the panel fitted beside it: 1 = ST7121, 3 = ST7123. M5GFX identifies its
+ * panel driver by exactly this value, so it is the only discriminator available
+ * to us either.
+ *
+ * Returns -1 when the part does not answer or the read fails.
+ */
+static int st_touch_fw_version(void)
+{
+    i2c_master_dev_handle_t dev = NULL;
+    const uint8_t reg[2] = {0x00, 0x00};
+    uint8_t value = 0;
+    int version = -1;
+
+    if (i2c_master_bus_add_device(i2c0, &(i2c_device_config_t){
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = ST7123_TOUCH_I2C_ADDR,
+            .scl_speed_hz = 100000,
+        }, &dev) != ESP_OK) {
+        return -1;
+    }
+    if (i2c_master_transmit_receive(dev, reg, sizeof(reg), &value, 1, 100) == ESP_OK) {
+        version = value;
+    }
+    i2c_master_bus_rm_device(dev);
+    return version;
+}
+
+/*
+ * Pulse LCD_RST for the panel that was detected.
+ *
+ * The ILI9881C revision has always been driven high directly and is happy with
+ * it. The ST7121/ST7123 revisions are not: M5Stack's reference driver holds the
+ * line low as a driven output and then releases it to an *input with a
+ * pull-up*, because driving it high disturbs the shared I2C bus on those boards.
+ * Both behaviours therefore have to be chosen after the revision is known,
+ * which is why this runs after detection rather than before.
+ */
+static void lcd_hardware_reset(bsp_panel_type_t panel)
+{
+    pi4io_set_pin_mode(pi4ioe1, 4, PI4IO_PIN_MODE_OUTPUT, false);
+    pi4io_set_output(pi4ioe1, 4, false);  // LCD_RST = Low
+
+    if (panel == BSP_PANEL_ILI9881C) {
+        vTaskDelay(pdMS_TO_TICKS(100));
+        pi4io_set_output(pi4ioe1, 4, true);  // driven high
+        vTaskDelay(pdMS_TO_TICKS(100));
+    } else {
+        vTaskDelay(pdMS_TO_TICKS(20));
+        pi4io_set_pin_mode(pi4ioe1, 4, PI4IO_PIN_MODE_INPUT, true);  // released
+        vTaskDelay(pdMS_TO_TICKS(120));
+    }
+}
+
 esp_err_t bsp_tab5_init(const bsp_tab5_config_t *config) {
     esp_err_t err;
 
@@ -140,7 +202,10 @@ esp_err_t bsp_tab5_init(const bsp_tab5_config_t *config) {
         [0] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = false },  // RF_INT_EXT_SWITCH
         [1] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = true },   // SPK_EN
         [2] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = true },   // EXT5V_EN
-        [4] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = true },   // LCD_RST
+        // LCD_RST starts low: the panel is held in reset until the board
+        // revision is known, because releasing the line differs between panels
+        // (see lcd_hardware_reset).
+        [4] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = false },  // LCD_RST
         [5] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = true },   // TP_RST
         [6] = { PI4IO_PIN_MODE_OUTPUT, .initial_value = true },   // CAM_RST
         [7] = { PI4IO_PIN_MODE_INPUT },                           // HP_DET
@@ -174,13 +239,6 @@ esp_err_t bsp_tab5_init(const bsp_tab5_config_t *config) {
         ESP_LOGW(TAG, "no BMI270; screen flip disabled");
     }
 
-    /* Reset the LCD. Touch reset is handled separately: the GT911 needs its INT
-     * pin driven while TP_RST is released (see touch_reset_and_probe). */
-    pi4io_set_output(pi4ioe1, 4, false);  // LCD_RST = Low
-    vTaskDelay(pdMS_TO_TICKS(100));
-    pi4io_set_output(pi4ioe1, 4, true);   // LCD_RST = High
-    vTaskDelay(pdMS_TO_TICKS(100));
-
     /*
      * Panel/touch detection.
      *
@@ -188,53 +246,78 @@ esp_err_t bsp_tab5_init(const bsp_tab5_config_t *config) {
      * presence and no ID we can read back. Every DSI init command "succeeds"
      * whether or not the panel understood it, so a wrong panel driver produces
      * a black screen with a completely clean log. The only signal available is
-     * which touch controller answers on I2C, and the panel is inferred from
-     * that pairing. Log the raw probe results so a bad inference is visible
+     * the touch controller, which is a separate part on I2C:
+     *
+     *  - GT911 at 0x5D/0x14                -> ILI9881C panel (first revision)
+     *  - ST controller at 0x55, FW 1       -> ST7121 panel
+     *  - ST controller at 0x55, FW 3       -> ST7123 panel
+     *
+     * The last two share an address, so the firmware version is the only thing
+     * that separates them. Log the raw results so a bad inference is visible
      * from the serial output instead of having to be guessed at.
+     *
+     * The ST probe runs first: on an ST board it avoids the GT911 address dance
+     * (which drags the shared interrupt line low) entirely. If 0x55 does not
+     * answer the ST part may simply not be up yet — the GT911 dance pulses
+     * TP_RST, which resets it too, so it is re-probed afterwards.
      */
-    bool have_st7123_tp = (i2c_master_probe(i2c0, ST7123_TOUCH_I2C_ADDR, 50) == ESP_OK);
+    bool have_st_touch = (i2c_master_probe(i2c0, ST7123_TOUCH_I2C_ADDR, 50) == ESP_OK);
+    int st_fw = have_st_touch ? st_touch_fw_version() : -1;
 
-    /* Pulses TP_RST, which also resets the ST7123 if that is the fitted part. */
-    uint8_t gt911_addr = touch_reset_and_probe();
-    if (!gt911_addr) {
-        /* The ST7123 does not use the INT strap; re-probe in case the pulse
-         * above brought it up. */
-        have_st7123_tp = (i2c_master_probe(i2c0, ST7123_TOUCH_I2C_ADDR, 50) == ESP_OK);
+    uint8_t gt911_addr = 0;
+    if (!have_st_touch) {
+        gt911_addr = touch_reset_and_probe();
+        if (!gt911_addr) {
+            have_st_touch = (i2c_master_probe(i2c0, ST7123_TOUCH_I2C_ADDR, 50) == ESP_OK);
+            if (have_st_touch) st_fw = st_touch_fw_version();
+        }
     }
 
-    ESP_LOGI(TAG, "touch probe: st7123@0x%02x=%s gt911@0x%02x=%s gt911@0x%02x=%s",
-             ST7123_TOUCH_I2C_ADDR, have_st7123_tp ? "yes" : "no",
+    ESP_LOGI(TAG, "touch probe: st@0x%02x=%s(fw=%d) gt911@0x%02x=%s gt911@0x%02x=%s",
+             ST7123_TOUCH_I2C_ADDR, have_st_touch ? "yes" : "no", st_fw,
              GT911_I2C_ADDR_PRIMARY, gt911_addr == GT911_I2C_ADDR_PRIMARY ? "yes" : "no",
              GT911_I2C_ADDR_BACKUP, gt911_addr == GT911_I2C_ADDR_BACKUP ? "yes" : "no");
 
-    if (!have_st7123_tp && !gt911_addr) {
+    if (!have_st_touch && !gt911_addr) {
         ESP_LOGE(TAG, "No touch controller found on I2C0 — cannot identify board revision");
         return ESP_ERR_NOT_FOUND;
     }
 
-    bsp_panel_type_t panel = have_st7123_tp ? BSP_PANEL_ST7123 : BSP_PANEL_ILI9881C;
+    bsp_panel_type_t panel;
+    if (have_st_touch) {
+        if (st_fw == 1) {
+            panel = BSP_PANEL_ST7121;
+        } else {
+            if (st_fw != 3) {
+                ESP_LOGW(TAG, "unknown ST touch firmware %d; assuming ST7123 panel", st_fw);
+            }
+            panel = BSP_PANEL_ST7123;
+        }
+    } else {
+        panel = BSP_PANEL_ILI9881C;
+    }
+
 #if defined(CONFIG_BSP_TAB5_PANEL_FORCE_ILI9881C)
     panel = BSP_PANEL_ILI9881C;
     ESP_LOGW(TAG, "panel driver forced to ILI9881C by Kconfig");
 #elif defined(CONFIG_BSP_TAB5_PANEL_FORCE_ST7123)
     panel = BSP_PANEL_ST7123;
     ESP_LOGW(TAG, "panel driver forced to ST7123 by Kconfig");
+#elif defined(CONFIG_BSP_TAB5_PANEL_FORCE_ST7121)
+    panel = BSP_PANEL_ST7121;
+    ESP_LOGW(TAG, "panel driver forced to ST7121 by Kconfig");
 #endif
     ESP_LOGI(TAG, "panel driver: %s (inferred from touch; override in menuconfig "
                   "if the screen stays black)",
+             panel == BSP_PANEL_ST7121 ? "ST7121" :
              panel == BSP_PANEL_ST7123 ? "ST7123" : "ILI9881C");
 
+    /* Touch reset is handled separately: the GT911 needs its INT pin driven
+     * while TP_RST is released (see touch_reset_and_probe). */
+    lcd_hardware_reset(panel);
+
     // Initialize the panel
-    if (panel == BSP_PANEL_ST7123) {
-        err = st7123_lcd_init(&(st7123_lcd_config_t){
-            .backlight_gpio = GPIO_NUM_22,
-            .size = (bsp_size_t){ 720, 1280 },
-            .pixel_format = BSP_PIXEL_FORMAT_RGB565,
-            .fb_num = config->display.fb_num,
-        }, &st7123_lcd);
-        BSP_RETURN_ERR(err);
-        frame_buffers = st7123_lcd_get_frame_buffers(st7123_lcd);
-    } else {
+    if (panel == BSP_PANEL_ILI9881C) {
         err = ili9881c_lcd_init(&(ili9881c_lcd_config_t){
             .backlight_gpio = GPIO_NUM_22,
             .size = (bsp_size_t){ 720, 1280 },
@@ -243,11 +326,38 @@ esp_err_t bsp_tab5_init(const bsp_tab5_config_t *config) {
         }, &ili9881c);
         BSP_RETURN_ERR(err);
         frame_buffers = ili9881c_lcd_get_frame_buffers(ili9881c);
+    } else {
+        /* ST7121 and ST7123 share a driver and a command set but not their
+         * values: a wrong table here is a black screen, and a wrong timing is a
+         * shifted or torn one, so the two always travel together. */
+        st7123_lcd_config_t lcd_config = {
+            .backlight_gpio = GPIO_NUM_22,
+            .size = (bsp_size_t){ 720, 1280 },
+            .pixel_format = BSP_PIXEL_FORMAT_RGB565,
+            .fb_num = config->display.fb_num,
+        };
+        if (panel == BSP_PANEL_ST7121) {
+            // From M5GFX Panel_ST7121.hpp + specs::tab5::panel_st7121.
+            lcd_config.lane_bit_rate_mbps = 900;
+            lcd_config.dpi_clock_freq_mhz = 70;
+            lcd_config.video_timing = (typeof(lcd_config.video_timing)){
+                .hsync_pulse_width = 2,  .hsync_back_porch = 40,  .hsync_front_porch = 40,
+                .vsync_pulse_width = 20, .vsync_back_porch = 24, .vsync_front_porch = 200,
+            };
+            lcd_config.init_cmds = bsp_lcd_st7121_specific_init_code_ptr;
+            lcd_config.init_cmds_size = bsp_lcd_st7121_specific_init_code_num;
+        } else {
+            lcd_config.init_cmds = bsp_lcd_st7123_specific_init_code_default_ptr;
+            lcd_config.init_cmds_size = bsp_lcd_st7123_specific_init_code_default_num;
+        }
+        err = st7123_lcd_init(&lcd_config, &st7123_lcd);
+        BSP_RETURN_ERR(err);
+        frame_buffers = st7123_lcd_get_frame_buffers(st7123_lcd);
     }
 
     // Initialize the touch controller that actually answered, independent of
     // the panel choice above — the two are separate parts.
-    if (have_st7123_tp) {
+    if (have_st_touch) {
         err = st7123_touch_init(&(st7123_touch_config_t){
             .i2c_bus = i2c0,
             .size = (bsp_size_t){ 720, 1280 },
